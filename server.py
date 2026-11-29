@@ -38,14 +38,13 @@ import threading
 import time
 from datetime import datetime
 
-from protocol import recv_header, send_header           # shared framing (Carson)
+from protocol import recv_header, send_header, send_file, recv_file           # shared framing (Carson)
 from login_protocol import server_login                 # ASSUMED name/signature, see note
 from tls_helpers import make_server_context             # ASSUMED name
 
 DEFAULT_PORT = 5050
 STORAGE_ROOT = os.path.realpath("storage")   # every client path is confined here
 LOG_FILE = "transfers.csv"
-CHUNK = 64 * 1024                            # stream big files in chunks, never whole
 LOG_COLUMNS = ["timestamp", "client", "username", "operation",
                "filename", "bytes", "duration_s", "status"]
 
@@ -100,17 +99,6 @@ def release(path):
 def is_busy(path):
     with _busy_lock:
         return path in _busy
-
-
-def recv_exact_to_file(conn, f, size):
-    """Read exactly `size` raw bytes from the socket into file f."""
-    remaining = size
-    while remaining > 0:
-        chunk = conn.recv(min(CHUNK, remaining))
-        if not chunk:
-            raise ConnectionError("client disconnected mid-upload")
-        f.write(chunk)
-        remaining -= len(chunk)
 
 
 def err(conn, msg):
@@ -177,21 +165,20 @@ def do_upload(conn, state, hdr):
     if not os.path.isdir(parent):
         return err(conn, "destination folder does not exist")
 
-    # overwrite prompt: ask the client before any bytes move
-    if os.path.exists(target):
-        send_header(conn, {"status": "exists"})
-        answer = recv_header(conn)
-        if not answer or not answer.get("overwrite"):
-            return err(conn, "upload cancelled (file exists)")
-    send_header(conn, {"status": "ready"})
+    if hdr.get("confirm"):
+        if os.path.exists(target):
+            send_header(conn, {"status": "exists"})
+            answer = recv_header(conn)
+            if not answer or not answer.get("overwrite"):
+                return err(conn, "upload cancelled (file exists)")
+        send_header(conn, {"status": "ready"})
 
     tmp = target + ".part"                   # write aside, rename when complete
     start = time.perf_counter()
     status = "ok"
     mark_busy(target)
     try:
-        with open(tmp, "wb") as f:
-            recv_exact_to_file(conn, f, size)
+        recv_file(conn, tmp, size)
         os.replace(tmp, target)
         send_header(conn, {"status": "ok", "msg": f"uploaded {name} ({size} bytes)"})
     except Exception:
@@ -217,12 +204,7 @@ def do_download(conn, state, hdr):
     mark_busy(target)
     try:
         send_header(conn, {"status": "ok", "size": size})
-        with open(target, "rb") as f:
-            while True:
-                chunk = f.read(CHUNK)
-                if not chunk:
-                    break
-                conn.sendall(chunk)
+        send_file(conn, target, size)
     except Exception:
         status = "error"
         raise
@@ -246,7 +228,7 @@ def handle_client(raw_conn, addr, ctx):
         conn = ctx.wrap_socket(raw_conn, server_side=True)      # TLS handshake
         # ASSUMPTION: server_login runs the AUTH exchange (3 attempts, replies
         # to the client) and returns the username, or None on failure.
-        user = server_login(conn)
+        user = server_login(conn, addr)
         if not user:
             print(f"[{label}] login failed")
             return
@@ -254,8 +236,9 @@ def handle_client(raw_conn, addr, ctx):
         state = {"cwd": STORAGE_ROOT, "user": user, "addr": label}
 
         while True:
-            hdr = recv_header(conn)
-            if hdr is None:                      # client closed the connection
+            try:
+                hdr = recv_header(conn)
+            except ConnectionError:
                 break
             cmd = str(hdr.get("cmd", "")).upper()
             if cmd == "QUIT":
