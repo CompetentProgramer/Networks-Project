@@ -232,3 +232,6 @@ client_downloads/
 *.wav
 *.mp3
 *.wav
+index.jsonstorage/
+transfers.csv
+testfiles/
