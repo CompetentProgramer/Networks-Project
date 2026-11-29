@@ -12,6 +12,7 @@ Commands (header fields) and replies match the contract at the top of client.py:
     MKDIR name          -> {"status":"ok", "msg":...}
     CD path             -> {"status":"ok", "msg":...}     (never leaves STORAGE_ROOT)
     DELETE name         -> {"status":"ok", "msg":...}     (file or empty folder)
+    RMDIR name          -> {"status":"ok", "msg":...}     (empty folder only; used by "subfolder delete")
     UPLOAD name, size   -> <size> raw bytes, then {"status":"ok", "msg":...}
     DOWNLOAD name       -> {"status":"ok", "size":N} then <N> raw bytes
     QUIT                -> {"status":"ok"} and the connection closes
@@ -29,28 +30,28 @@ and an existing file is overwritten.
 File naming: files are stored as TS001.txt / AS002.wav / VS003.mp4 / OS004.bin
 (see naming.py). Clients still see and use their original file names.
 
-Every transfer is appended to transfers.csv (columns in LOG_COLUMNS), which the
-analysis.py "report" command reads.
+Statistics: the analysis module's ServerStats (analysis.py) is created when the
+server starts and records every transfer to transfers.csv (rate inputs, transfer
+time, response time and the number of clients connected at the time). The
+analysis.py "report" command reads that file; Ctrl+C prints a summary.
 """
 
 import argparse
-import csv
 import os
 import socket
 import threading
 import time
-from datetime import datetime
 
 from protocol import recv_header, send_header, send_file, recv_file
 from login_protocol import server_login
 from tls_helpers import make_server_context
 from naming import FileIndex
+from analysis import ServerStats
 
 DEFAULT_PORT = 5050
 STORAGE_ROOT = os.path.realpath("storage")   # every client path is confined here
 LOG_FILE = "transfers.csv"
-LOG_COLUMNS = ["timestamp", "client", "username", "operation",
-               "filename", "bytes", "duration_s", "status"]
+stats = ServerStats(LOG_FILE)    # analysis module, started with the server
 
 # The name index lives next to the storage folder, NOT inside it, so clients
 # can never list, download or delete it.
@@ -60,21 +61,20 @@ index = FileIndex(os.path.join(os.path.dirname(STORAGE_ROOT), "index.json"))
 _log_lock = threading.Lock()
 _busy_lock = threading.Lock()
 _busy = {}          # client-visible absolute path -> transfers currently using it
+_clients_lock = threading.Lock()
+_active_clients = 0  # logged-in clients right now (third metric: server load)
 
 
 # ============================ helpers =======================================
 
-def log_transfer(client, username, operation, filename, nbytes, duration, status):
-    """Append one row to transfers.csv (thread-safe)."""
-    with _log_lock:
-        new_file = not os.path.exists(LOG_FILE) or os.path.getsize(LOG_FILE) == 0
-        with open(LOG_FILE, "a", newline="") as f:
-            w = csv.writer(f)
-            if new_file:
-                w.writerow(LOG_COLUMNS)
-            w.writerow([datetime.now().isoformat(timespec="seconds"), client,
-                        username, operation, filename, nbytes,
-                        f"{duration:.6f}", status])
+def log_transfer(client, username, operation, filename, nbytes, duration,
+                 status, response=0.0):
+    """Record one transfer through the analysis module (thread-safe)."""
+    with _clients_lock:
+        load = _active_clients
+    stats.record(client=client, username=username, operation=operation,
+                 filename=filename, bytes=nbytes, duration_s=duration,
+                 status=status, concurrent_clients=load, response_s=response)
 
 
 def safe_path(base, name):
@@ -125,6 +125,17 @@ def kind(target):
 def mark_busy(path):
     with _busy_lock:
         _busy[path] = _busy.get(path, 0) + 1
+
+
+def try_claim(path):
+    """Exclusive claim for an upload. False if the path is in use by anyone.
+    Check-and-set happens under one lock, so two uploads of the same new
+    name can no longer both get in."""
+    with _busy_lock:
+        if path in _busy:
+            return False
+        _busy[path] = 1
+        return True
 
 
 def release(path):
@@ -195,67 +206,93 @@ def do_delete(conn, state, hdr):
     send_header(conn, {"status": "ok", "msg": f"deleted {hdr['name']}"})
 
 
+def do_rmdir(conn, state, hdr):
+    """subfolder delete: like DELETE but only ever removes an empty folder."""
+    target = safe_path(state["cwd"], hdr["name"])
+    if target == STORAGE_ROOT:
+        return err(conn, "cannot delete the storage root")
+    if not os.path.isdir(target):
+        return err(conn, "no such folder")
+    if os.listdir(target):
+        return err(conn, "folder is not empty")
+    os.rmdir(target)
+    send_header(conn, {"status": "ok", "msg": f"deleted folder {hdr['name']}"})
+
+
 def do_upload(conn, state, hdr):
+    t_req = time.perf_counter()                  # response time starts here
     name, size = hdr["name"], hdr["size"]
     if not isinstance(size, int) or size < 0:
         return err(conn, "invalid size")
     target = safe_path(state["cwd"], name)
     if target == STORAGE_ROOT or os.path.isdir(target):
         return err(conn, "a folder with that name exists")
-    if is_busy(target):
-        return err(conn, "file is currently being transferred")
     if not os.path.isdir(os.path.dirname(target)):
         return err(conn, "destination folder does not exist")
+    # Exclusive claim (atomic): refuses if another upload/download/delete
+    # already holds this path, so two same-name uploads cannot collide.
+    if not try_claim(target):
+        return err(conn, "file is currently being transferred")
 
-    # overwrite prompt: only for clients that opt in with "confirm": true.
-    # Older clients just send the bytes right after the header.
-    if hdr.get("confirm"):
-        if file_physical(target):
-            send_header(conn, {"status": "exists"})
-            answer = recv_header(conn)
-            if not answer or not answer.get("overwrite"):
-                return err(conn, "upload cancelled (file exists)")
-        send_header(conn, {"status": "ready"})
-
-    key = key_of(target)
-    was_new = index.lookup(key) is None
-    stored = index.assign(key)                   # e.g. TS001.txt
-    dest = physical(target, stored)
-    tmp = dest + ".part"                         # write aside, rename when complete
-
-    start = time.perf_counter()
+    start = None
     status = "ok"
-    mark_busy(target)
+    response = 0.0
+    key = key_of(target)
+    was_new = False
+    tmp = None
     try:
-        recv_file(conn, tmp, size)
-        os.replace(tmp, dest)
-        send_header(conn, {"status": "ok", "msg": f"uploaded {name} ({size} bytes)"})
-    except Exception:
-        status = "error"
-        if os.path.exists(tmp):
-            os.remove(tmp)
-        if was_new:                              # don't leave a ghost index entry
-            index.remove(key)
-        raise
+        # overwrite prompt: only for clients that opt in with "confirm": true.
+        # Older clients just send the bytes right after the header.
+        if hdr.get("confirm"):
+            if file_physical(target):
+                send_header(conn, {"status": "exists"})
+                answer = recv_header(conn)
+                if not answer or not answer.get("overwrite"):
+                    return err(conn, "upload cancelled (file exists)")
+            send_header(conn, {"status": "ready"})
+
+        was_new = index.lookup(key) is None
+        stored = index.assign(key)               # e.g. TS001.txt
+        dest = physical(target, stored)
+        tmp = dest + ".part"                     # write aside, rename when complete
+
+        response = time.perf_counter() - t_req
+        start = time.perf_counter()
+        try:
+            recv_file(conn, tmp, size)
+            os.replace(tmp, dest)
+            send_header(conn, {"status": "ok",
+                               "msg": f"uploaded {name} ({size} bytes)"})
+        except Exception:
+            status = "error"
+            if os.path.exists(tmp):
+                os.remove(tmp)
+            if was_new:                          # don't leave a ghost index entry
+                index.remove(key)
+            raise
+        finally:
+            log_transfer(state["addr"], state["user"], "upload", name,
+                         size if status == "ok" else 0,
+                         time.perf_counter() - start, status, response)
     finally:
         release(target)
-        log_transfer(state["addr"], state["user"], "upload", name,
-                     size if status == "ok" else 0,
-                     time.perf_counter() - start, status)
 
 
 def do_download(conn, state, hdr):
+    t_req = time.perf_counter()                  # response time starts here
     name = hdr["name"]
     target = safe_path(state["cwd"], name)
     path = file_physical(target)
     if path is None:
         return err(conn, "no such file")
     size = os.path.getsize(path)
-    start = time.perf_counter()
     status = "ok"
+    response = 0.0
+    start = time.perf_counter()
     mark_busy(target)
     try:
         send_header(conn, {"status": "ok", "size": size})
+        response = time.perf_counter() - t_req
         send_file(conn, path, size)
     except Exception:
         status = "error"
@@ -264,18 +301,20 @@ def do_download(conn, state, hdr):
         release(target)
         log_transfer(state["addr"], state["user"], "download", name,
                      size if status == "ok" else 0,
-                     time.perf_counter() - start, status)
+                     time.perf_counter() - start, status, response)
 
 
 HANDLERS = {"LIST": do_list, "MKDIR": do_mkdir, "CD": do_cd,
-            "DELETE": do_delete, "UPLOAD": do_upload, "DOWNLOAD": do_download}
+            "DELETE": do_delete, "RMDIR": do_rmdir, "UPLOAD": do_upload, "DOWNLOAD": do_download}
 
 
 # ============================ per-client thread =============================
 
 def handle_client(raw_conn, addr, ctx):
+    global _active_clients
     label = f"{addr[0]}:{addr[1]}"
     conn = None
+    counted = False
     try:
         conn = ctx.wrap_socket(raw_conn, server_side=True)      # TLS handshake
         # server_login runs the AUTH exchange (3 attempts, replies to the
@@ -285,6 +324,9 @@ def handle_client(raw_conn, addr, ctx):
             print(f"[{label}] login failed")
             return
         print(f"[{label}] {user} logged in")
+        with _clients_lock:
+            _active_clients += 1
+        counted = True
         state = {"cwd": STORAGE_ROOT, "user": user, "addr": label}
 
         while True:
@@ -313,6 +355,9 @@ def handle_client(raw_conn, addr, ctx):
     except Exception as e:
         print(f"[{label}] session ended: {e}")
     finally:
+        if counted:
+            with _clients_lock:
+                _active_clients -= 1
         try:
             (conn or raw_conn).close()
         except OSError:
@@ -347,6 +392,7 @@ def main():
                              daemon=True).start()
     except KeyboardInterrupt:
         print("\nshutting down")
+        stats.summary()
     finally:
         srv.close()
 
