@@ -1,8 +1,11 @@
 """
 1. Interactive:
-       python client.py --host <server-ip> --user alice
-   then type: dir | mkdir <name> | cd <path> | upload <file> | download <name>
-              | delete <name> | quit
+       python client.py
+   then type: connect <ip> [port] | dir | mkdir <name> | cd <path>
+              | subfolder create <path> | subfolder delete <path>
+              | upload <file> | download <name> | delete <name>
+              | disconnect | quit
+   (python client.py --host <ip> --user alice connects right away.)
 
 2. As a library (used by analysis.py for the benchmark):
        c = FileClient(host, port, user, password)
@@ -16,8 +19,12 @@ tls_helpers.py and login_protocol.py (authentication teammate's modules).
 Assumed server replies (agree these with the server owner):
     LIST      -> {"status":"ok", "entries":[{"name":..., "type":"file"|"dir", "size":N}, ...]}
     MKDIR/CD/DELETE -> {"status":"ok", "msg":...}
-    UPLOAD    -> client sends header {"cmd","name","size"} then <size> raw bytes,
-                 server answers {"status":"ok", "msg":...} after receiving them
+    UPLOAD    -> client sends header {"cmd","name","size","confirm":true} and WAITS:
+                   {"status":"ready"}  -> client sends <size> raw bytes
+                   {"status":"exists"} -> client asks the user, sends {"overwrite":bool}
+                   {"status":"error"}  -> rejected, no bytes are sent
+                 after the bytes the server answers {"status":"ok", "msg":...}
+    RMDIR     -> {"status":"ok", "msg":...}  (subfolder delete, empty folders only)
     DOWNLOAD  -> server answers {"status":"ok", "size":N} then <N> raw bytes
     any failure -> {"status":"error", "msg":"why"}
 """
@@ -41,6 +48,10 @@ class FileShareError(Exception):
     """Raised when the server answers with status "error"."""
 
 
+class FileExistsOnServer(FileShareError):
+    """Upload cancelled because the file exists and overwriting was declined."""
+
+
 class FileClient:
     """One connection to the server. Each public method is one user command."""
 
@@ -52,6 +63,7 @@ class FileClient:
         self.use_tls = use_tls
         self.cafile = cafile            # path to server.crt (defaults to ./server.crt)
         self.sock = None
+        self.last_response_s = 0.0      # time to the server's first reply (3rd metric)
 
     # ---- connection ---------------------------------------------------------
 
@@ -117,15 +129,39 @@ class FileClient:
     def delete(self, name):
         return self._request({"cmd": "DELETE", "name": name}).get("msg", "")
 
-    def upload(self, local_path, remote_name=None):
+    def rmdir(self, name):
+        """Delete an (empty) subfolder."""
+        return self._request({"cmd": "RMDIR", "name": name}).get("msg", "")
+
+    def upload(self, local_path, remote_name=None, overwrite=False,
+               confirm_overwrite=None):
         """
         Upload a local file. Returns (bytes_sent, seconds).
-        Timing covers sending the bytes AND waiting for the server's ok
+
+        The server answers BEFORE any file bytes move, so a rejected upload
+        (missing folder, file busy, ...) raises FileShareError and the session
+        stays usable. If the file already exists the server asks: overwrite=True
+        agrees, otherwise confirm_overwrite(name) is called (it returns True or
+        False); declining raises FileExistsOnServer. The returned time covers
+        sending the bytes AND waiting for the server's final ok (not the time
+        the user spent answering the prompt).
         """
         size = os.path.getsize(local_path)
         name = remote_name or os.path.basename(local_path)
+        t0 = time.perf_counter()
+        send_header(self.sock, {"cmd": "UPLOAD", "name": name, "size": size,
+                                "confirm": True})
+        reply = recv_header(self.sock)
+        self.last_response_s = time.perf_counter() - t0
+        if reply.get("status") == "exists":
+            go = overwrite or (confirm_overwrite(name) if confirm_overwrite else False)
+            send_header(self.sock, {"overwrite": bool(go)})
+            reply = recv_header(self.sock)           # "ready", or "error" if declined
+            if not go:
+                raise FileExistsOnServer(f"{name} already exists on the server")
+        if reply.get("status") != "ready":           # error -> raise, nothing sent
+            raise FileShareError(reply.get("msg", "unknown server error"))
         start = time.perf_counter()
-        send_header(self.sock, {"cmd": "UPLOAD", "name": name, "size": size})
         send_file(self.sock, local_path, size)
         self._checked(recv_header(self.sock))
         return size, time.perf_counter() - start
@@ -140,6 +176,7 @@ class FileClient:
         start = time.perf_counter()
         send_header(self.sock, {"cmd": "DOWNLOAD", "name": name})
         reply = self._checked(recv_header(self.sock))
+        self.last_response_s = time.perf_counter() - start
         size = int(reply["size"])
         recv_file(self.sock, dest, size)
         return size, time.perf_counter() - start, dest
@@ -161,13 +198,33 @@ def _print_entries(entries):
             print(f"  {e}")
 
 
-def interactive(client):
+HELP = ("Commands: connect <ip> [port] | dir | mkdir <name> | cd <path> | "
+        "subfolder create|delete <path> | upload <file> | download <name> | "
+        "delete <name> | disconnect | quit")
+
+
+def open_connection(host, port, user, args):
+    """Ask for the password (env var or hidden prompt), connect and log in."""
+    password = os.environ.get("FILE_SHARE_PASSWORD") or \
+        getpass.getpass(f"Password for {user}: ")
+    client = FileClient(host, port, user, password,
+                        use_tls=not args.no_tls, cafile=args.cafile)
+    print(client.connect())
+    return client
+
+
+def ask_overwrite(name):
+    answer = input(f"'{name}' already exists on the server. Overwrite? [y/N] ")
+    return answer.strip().lower() in ("y", "yes")
+
+
+def interactive(args, client=None):
     """Read commands from the keyboard until the user types quit."""
-    print("Commands: dir | mkdir <name> | cd <path> | upload <file> | "
-          "download <name> | delete <name> | quit")
+    print(HELP)
     while True:
+        prompt = f"{client.user}> " if client else "client> "
         try:
-            line = input(f"{client.user}> ").strip()
+            line = input(prompt).strip()
         except (EOFError, KeyboardInterrupt):
             print()
             break
@@ -178,61 +235,101 @@ def interactive(client):
         try:
             if cmd in ("quit", "exit"):
                 break
+            elif cmd == "connect":
+                parts = arg.split()
+                if not parts:
+                    print("Usage: connect <server-ip> [port]")
+                    continue
+                if client:
+                    client.close()
+                    client = None
+                port = int(parts[1]) if len(parts) > 1 else DEFAULT_PORT
+                user = args.user or input("Username: ").strip()
+                client = open_connection(parts[0], port, user, args)
+            elif cmd == "disconnect":
+                if client:
+                    client.close()
+                    client = None
+                    print("Disconnected")
+                else:
+                    print("Not connected")
+            elif client is None:
+                print("Not connected. Use: connect <server-ip> [port]")
             elif cmd in ("dir", "ls", "list"):
                 _print_entries(client.list_dir())
             elif cmd == "mkdir" and arg:
                 print(client.mkdir(arg) or "Folder created")
             elif cmd == "cd" and arg:
                 print(client.cd(arg) or f"Now in {arg}")
+            elif cmd == "subfolder":
+                action, _, path = arg.partition(" ")
+                action, path = action.lower(), path.strip()
+                if action == "create" and path:
+                    print(client.mkdir(path) or "Subfolder created")
+                elif action == "delete" and path:
+                    print(client.rmdir(path) or "Subfolder deleted")
+                else:
+                    print("Usage: subfolder create <path> | subfolder delete <path>")
             elif cmd in ("delete", "rm") and arg:
                 print(client.delete(arg) or "Deleted")
             elif cmd == "upload" and arg:
-                size, secs = client.upload(arg)
+                size, secs = client.upload(arg, confirm_overwrite=ask_overwrite)
                 print(f"Uploaded {size:,} bytes in {secs:.3f}s "
-                      f"({size * 8 / secs / 1e6:.2f} Mbit/s)")
+                      f"({size / secs / 1e6:.2f} MB/s)")
             elif cmd == "download" and arg:
                 size, secs, path = client.download(arg)
-                print(f"Downloaded {size:,} bytes in {secs:.3f}s -> {path}")
+                print(f"Downloaded {size:,} bytes in {secs:.3f}s "
+                      f"({size / secs / 1e6:.2f} MB/s) -> {path}")
             else:
                 print("Unknown or incomplete command")
+        except FileExistsOnServer as err:
+            print(f"Upload cancelled: {err}")
         except FileNotFoundError as err:
             print(f"Local file error: {err}")
         except FileShareError as err:
             print(f"Server error: {err}")
-        # ConnectionError/OSError are not caught here: the session is dead,
-        # main() reports it and exits.
+        except PermissionError as err:
+            print(f"Login failed: {err}")
+        except ssl.SSLError as err:
+            print(f"TLS error: {err}")
+        except ValueError:
+            print("Invalid port number")
+        except (ConnectionError, OSError) as err:
+            print(f"Connection problem: {err}")
+            if client:
+                client.close()
+                client = None
+            print("Disconnected. Use: connect <server-ip> [port]")
+    if client:
+        client.close()
 
 
 def main():
     parser = argparse.ArgumentParser(description="CNT3004 file sharing client")
-    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--host", help="connect immediately (or use the connect command)")
     parser.add_argument("--port", type=int, default=DEFAULT_PORT)
-    parser.add_argument("--user", required=True)
+    parser.add_argument("--user", help="username (asked on connect if not given)")
     parser.add_argument("--cafile", help="server.crt path (default ./server.crt)")
     parser.add_argument("--no-tls", action="store_true",
                         help="plaintext, ONLY for the Wireshark comparison")
     args = parser.parse_args()
 
-    # The password comes from the environment (scripts) or a hidden prompt.
-    password = os.environ.get("FILE_SHARE_PASSWORD") or \
-        getpass.getpass(f"Password for {args.user}: ")
-
-    client = FileClient(args.host, args.port, args.user, password,
-                        use_tls=not args.no_tls, cafile=args.cafile)
-    try:
-        print(client.connect())
-        interactive(client)
-    except PermissionError as err:
-        print(f"Login failed: {err}")
-        sys.exit(1)
-    except ssl.SSLError as err:
-        print(f"TLS error: {err}")
-        sys.exit(1)
-    except (ConnectionError, OSError) as err:
-        print(f"Connection problem: {err}")
-        sys.exit(1)
-    finally:
-        client.close()
+    client = None
+    if args.host:
+        if not args.user:
+            args.user = input("Username: ").strip()
+        try:
+            client = open_connection(args.host, args.port, args.user, args)
+        except PermissionError as err:
+            print(f"Login failed: {err}")
+            sys.exit(1)
+        except ssl.SSLError as err:
+            print(f"TLS error: {err}")
+            sys.exit(1)
+        except (ConnectionError, OSError) as err:
+            print(f"Connection problem: {err}")
+            sys.exit(1)
+    interactive(args, client)
 
 
 if __name__ == "__main__":
