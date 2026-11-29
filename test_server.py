@@ -314,8 +314,8 @@ def test_transfer_log():
         raise Skip("pass --csv PATH to check transfers.csv")
     with open(ARGS.csv, newline="") as f:
         rows = list(csv.DictReader(f))
-    want = ["timestamp", "client", "username", "operation",
-            "filename", "bytes", "duration_s", "status"]
+    want = ["timestamp", "client", "username", "operation", "filename", "bytes",
+            "duration_s", "status", "concurrent_clients", "response_s"]
     assert rows, "transfers.csv has no rows"
     assert list(rows[0].keys()) == want, f"columns are {list(rows[0].keys())}"
     assert {r["operation"] for r in rows} <= {"upload", "download"}
